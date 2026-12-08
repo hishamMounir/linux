@@ -25,6 +25,8 @@ struct apple_mbox {
 	void __iomem *regs;
 	const struct apple_mbox_hw *hw;
 	bool active;
+	/* Owned explicit M5 test claim; normal start refuses while held. */
+	void *polled_owner;
 
 	int irq_recv_not_empty;
 	int irq_send_empty;
@@ -52,5 +54,15 @@ void apple_mbox_stop_retained(struct apple_mbox *mbox);
 int apple_mbox_poll(struct apple_mbox *mbox);
 int apple_mbox_send(struct apple_mbox *mbox, struct apple_mbox_msg msg,
 		    bool atomic);
+
+/* Bounded process-context M5 test interface; no IRQ/FIFO reset or DMA. */
+#define APPLE_MBOX_POLLED_RX_ENABLED BIT(0)
+#define APPLE_MBOX_POLLED_RX_EMPTY BIT(1)
+#define APPLE_MBOX_POLLED_TX_FULL BIT(2)
+int apple_mbox_polled_claim(struct apple_mbox *mbox, void *owner);
+int apple_mbox_polled_status(struct apple_mbox *mbox, void *owner, u32 *status);
+int apple_mbox_polled_recv(struct apple_mbox *mbox, void *owner, struct apple_mbox_msg *msg);
+int apple_mbox_polled_send(struct apple_mbox *mbox, void *owner, struct apple_mbox_msg msg);
+int apple_mbox_polled_release(struct apple_mbox *mbox, void *owner);
 
 #endif

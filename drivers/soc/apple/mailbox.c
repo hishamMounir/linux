@@ -263,6 +263,9 @@ static int __apple_mbox_start(struct apple_mbox *mbox, bool retained)
 {
 	int ret;
 
+	if (READ_ONCE(mbox->polled_owner))
+		return -EBUSY;
+
 	if (mbox->active)
 		return 0;
 
@@ -415,6 +418,128 @@ struct apple_mbox *apple_mbox_get_byname(struct device *dev, const char *name)
 	return apple_mbox_get(dev, index);
 }
 EXPORT_SYMBOL(apple_mbox_get_byname);
+
+/* SPDX-License-Identifier: GPL-2.0-or-later
+ * Owned M5-only test API inside the existing Linux mailbox provider.
+ * Reuses reviewed public ASC fields. No IRQ enabling, FIFO control writes,
+ * reset, CPU RUN change, DART access or unbounded polling.
+ */
+static bool apple_mbox_polled_idle(struct apple_mbox *m)
+{
+	return !m->active && !m->rx && !m->cookie && !m->tx_irq_armed;
+}
+static bool apple_mbox_polled_owned(struct apple_mbox *m, void *owner)
+{
+	return owner && m->polled_owner == owner && apple_mbox_polled_idle(m);
+}
+int apple_mbox_polled_claim(struct apple_mbox *m, void *owner)
+{
+	int ret = -EBUSY;
+	if (!owner || !of_device_is_compatible(m->dev->of_node, "apple,t8142-asc-mailbox") ||
+	    m->hw->has_irq_controls || m->hw->i2a_control != APPLE_ASC_MBOX_I2A_CONTROL ||
+	    m->hw->a2i_control != APPLE_ASC_MBOX_A2I_CONTROL)
+		return -EINVAL;
+	device_lock(m->dev);
+	if (m->polled_owner || !apple_mbox_polled_idle(m))
+		goto out;
+	WRITE_ONCE(m->polled_owner, owner);
+	ret = pm_runtime_resume_and_get(m->dev);
+	if (ret < 0)
+		WRITE_ONCE(m->polled_owner, NULL);
+	else
+		ret = 0;
+out:
+	device_unlock(m->dev);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_mbox_polled_claim);
+
+int apple_mbox_polled_status(struct apple_mbox *m, void *owner, u32 *status)
+{
+	u32 rx, tx;
+	int ret = -EPERM;
+	if (!status)
+		return -EINVAL;
+	device_lock(m->dev);
+	if (!apple_mbox_polled_owned(m, owner))
+		goto out;
+	rx = readl_relaxed(m->regs + m->hw->i2a_control);
+	tx = readl_relaxed(m->regs + m->hw->a2i_control);
+	*status = ((rx & m->hw->control_enable) ? APPLE_MBOX_POLLED_RX_ENABLED : 0) |
+		  ((rx & m->hw->control_empty) ? APPLE_MBOX_POLLED_RX_EMPTY : 0) |
+		  ((tx & m->hw->control_full) ? APPLE_MBOX_POLLED_TX_FULL : 0);
+	ret = 0;
+out:
+	device_unlock(m->dev);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_mbox_polled_status);
+
+int apple_mbox_polled_recv(struct apple_mbox *m, void *owner, struct apple_mbox_msg *msg)
+{
+	unsigned long flags;
+	u32 control;
+	int ret = -EPERM;
+	if (!msg)
+		return -EINVAL;
+	device_lock(m->dev);
+	if (!apple_mbox_polled_owned(m, owner))
+		goto out;
+	spin_lock_irqsave(&m->rx_lock, flags);
+	control = readl_relaxed(m->regs + m->hw->i2a_control);
+	ret = 0;
+	if (!(control & m->hw->control_empty)) {
+		msg->msg0 = readq_relaxed(m->regs + m->hw->i2a_recv0);
+		msg->msg1 = FIELD_GET(APPLE_MBOX_MSG1_MSG,
+				     readq_relaxed(m->regs + m->hw->i2a_recv1));
+		ret = 1;
+	}
+	spin_unlock_irqrestore(&m->rx_lock, flags);
+out:
+	device_unlock(m->dev);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_mbox_polled_recv);
+
+int apple_mbox_polled_send(struct apple_mbox *m, void *owner, struct apple_mbox_msg msg)
+{
+	unsigned long flags;
+	u32 control;
+	int ret = -EPERM;
+	device_lock(m->dev);
+	if (!apple_mbox_polled_owned(m, owner))
+		goto out;
+	spin_lock_irqsave(&m->tx_lock, flags);
+	control = readl_relaxed(m->regs + m->hw->a2i_control);
+	ret = -EAGAIN;
+	if (!(control & m->hw->control_full)) {
+		writeq_relaxed(msg.msg0, m->regs + m->hw->a2i_send0);
+		writeq_relaxed(FIELD_PREP(APPLE_MBOX_MSG1_MSG, msg.msg1),
+			       m->regs + m->hw->a2i_send1);
+		ret = 0;
+	}
+	spin_unlock_irqrestore(&m->tx_lock, flags);
+out:
+	device_unlock(m->dev);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_mbox_polled_send);
+
+int apple_mbox_polled_release(struct apple_mbox *m, void *owner)
+{
+	int ret = -EPERM;
+	device_lock(m->dev);
+	if (!apple_mbox_polled_owned(m, owner))
+		goto out;
+	pm_runtime_mark_last_busy(m->dev);
+	pm_runtime_put_autosuspend(m->dev);
+	WRITE_ONCE(m->polled_owner, NULL);
+	ret = 0;
+out:
+	device_unlock(m->dev);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_mbox_polled_release);
 
 static int apple_mbox_probe(struct platform_device *pdev)
 {
