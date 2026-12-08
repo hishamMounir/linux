@@ -39,6 +39,69 @@
 #include <linux/overflow.h>
 
 #include "dma-iommu.h"
+#include <linux/dma-map-ops.h>
+#include <linux/mm.h>
+#include <linux/preempt.h>
+#include <linux/unaligned.h>
+/* SPDX-License-Identifier: GPL-2.0-only
+ * Owned experiment policy; descriptor format from reviewed public Linux
+ * io-pgtable-dart.c APPLE_DART2. No captured/Apple implementation inputs.
+ */
+#ifndef OWN_DART_POLICY_H
+#define OWN_DART_POLICY_H
+typedef unsigned long long od_u64;
+#define OD_PAGE 16384ULL
+#define OD_IOVA (1ULL << 35)
+#define OD_SLOT_BYTES (1ULL << 25)
+#define OD_SLOT 1024
+static inline int od_disjoint(od_u64 a, od_u64 n, od_u64 b, od_u64 m)
+{
+	return n && m && a+n>=a && b+m>=b && (a+n<=b || b+m<=a);
+}
+static inline int od_declarations(od_u64 start, od_u64 end, od_u64 root,
+				  od_u64 count, od_u64 base, od_u64 size)
+{
+	return start==root && !(start&(OD_PAGE-1)) && !(end&(OD_PAGE-1)) &&
+		end>start && end<=(1ULL<<42) && end-start<=64*OD_PAGE &&
+		count>0 && count<64 && (count+1)*OD_PAGE<=end-start &&
+		base==(1ULL<<40) && size==(1ULL<<36);
+}
+static inline od_u64 od_descriptor(od_u64 pa, int leaf)
+{
+	if ((pa&(OD_PAGE-1)) || pa>=(1ULL<<42)) return 0;
+	return ((pa>>4)&(((1ULL<<38)-1)&~((1ULL<<10)-1))) | 1 |
+		(leaf ? (0xfffULL<<40) : 0);
+}
+/* Callbacks make the actual publication/lifetime sequence CPU-testable.
+ * cas returns negative on an access error, 0 on occupied, 1 on publication.
+ * Only equality with zero may escape the CAS callback; no descriptor decode.
+ * A positive CAS pins BEFORE any readback/flush that might fail.
+ */
+struct od_publish_ops {
+	int (*cas)(void *);
+	void (*pin)(void *);
+	int (*readback)(void *);
+	int (*flush)(void *);
+};
+static inline int od_publish(void *ctx, const struct od_publish_ops *ops,
+			     int *published, int *readback, int *flushed)
+{
+	int ret;
+	if (*published) return -16; /* EBUSY, never a second root access. */
+	ret=ops->cas(ctx);
+	if (ret<=0) return ret<0 ? ret : -17; /* EEXIST */
+	*published=1;
+	ops->pin(ctx);
+	ret=ops->readback(ctx);
+	if (ret) return ret;
+	*readback=1;
+	ret=ops->flush(ctx);
+	if (ret) return ret;
+	*flushed=1;
+	return 0;
+}
+#endif
+
 
 #define DART_MAX_STREAMS 256
 #define DART_MAX_TTBR 4
@@ -232,6 +295,7 @@ struct apple_dart_hw {
  * @iommu: iommu core device
  */
 struct apple_dart {
+	struct apple_dart_m5_test *m5_test;
 	struct device *dev;
 	const struct apple_dart_hw *hw;
 
@@ -1539,6 +1603,10 @@ static struct iommu_group *apple_dart_device_group(struct device *dev)
 
 	for_each_stream_map(i, cfg, stream_map) {
 		for_each_set_bit(sid, stream_map->sidmap, stream_map->dart->num_streams) {
+			if (stream_map->dart->m5_test) {
+				res = ERR_PTR(-EBUSY);
+				goto out;
+			}
 			struct iommu_group *stream_group =
 				stream_map->dart->sid2group[sid];
 
@@ -1600,6 +1668,371 @@ out:
 	mutex_unlock(&apple_dart_groups_lock);
 	return res;
 }
+
+/* SPDX-License-Identifier: GPL-2.0-only
+ * Owned M5-only test extension inside the normal provider. Source format and
+ * existing register definitions: public GravityLinux/linux 40e3c40a16ca.
+ * Preserves the previously qualified one zero-only slot1024 CAS boundary.
+ * No foreign root walk/import/nonzero decode, reset, TCR/TTBR/protect writes,
+ * FIFO/IRQ changes or firmware-buffer content inspection.
+ */
+/* Exact owned-buffer profiles previously bounded in the v31 RAM control.
+ * Extra mappings are created only on an explicit request after root publication.
+ */
+struct apple_dart_m5_extra {
+ struct page *pages;
+ dma_addr_t dma;
+ bool mapped, published, complete;
+};
+struct apple_dart_m5_profile {u32 order, offset, capacity, first_leaf;};
+static const struct apple_dart_m5_profile apple_dart_m5_profiles[3]={
+ {2,16384,16384,1},       /* SYSLOG: 64KiB allocation, middle16KiB */
+ {7,524288,1048576,64},   /* IOMFB: 2MiB allocation, middle1MiB */
+ {3,49152,32768,2},      /* System AFK: 128KiB allocation, middle32KiB */
+};
+struct apple_dart_m5_test {
+	struct apple_dart *dart;
+	struct apple_dart_m5_extra extra[3];
+	struct device *client;
+	struct module *owner;
+	struct apple_dart_m5_declaration declaration;
+	struct page *leaf, *allocation;
+	dma_addr_t leaf_dma, allocation_dma;
+	bool leaf_mapped, allocation_mapped;
+	void *root;
+	u64 descriptor;
+	int published, readback, flushed;
+	bool buffer_error;
+	u64 initial_faults;
+};
+
+static int apple_dart_m5_register_gate(struct apple_dart *dart, u64 root)
+{
+	u32 word;
+	int sid;
+	if (!dart->locked || dart->hw->type!=DART_T8110 ||
+	    dart->hw->fmt!=APPLE_DART2 || dart->pgsize!=OD_PAGE ||
+	    dart->num_streams!=32 || dart->oas!=42 ||
+	    (readl(dart->regs+DART_T8110_PARAMS3)&0x3f3fffff)!=((42U<<24)|(42U<<16)|0x204) ||
+	    readl(dart->regs+DART_TCR(dart,23))!=DART_T8110_TCR_TRANSLATE_ENABLE ||
+	    !(readl(dart->regs+DART_T8110_PROTECT)&DART_T8110_PROTECT_TTBR_TCR))
+		return -EOPNOTSUPP;
+	for(sid=0;sid<32;sid++) {
+		if (dart->sid_remap && dart->sid_remap[sid]!=sid) return -EOPNOTSUPP;
+		word=readl(dart->regs+DART_TTBR(dart,sid,0));
+		if(sid==23) {
+			if (!(word&1) || (word&~0x3ffffffdU) ||
+			    (((u64)(word&0x3ffffffcU)>>2)<<14)!=root) return -EINVAL;
+		} else if(word&1) return -EBUSY;
+	}
+	return 0;
+}
+
+static int apple_dart_m5_segment_gate(struct device_node *dcp)
+{
+	const unsigned char *segments;
+	int length, i;
+	segments=of_get_property(dcp,"owned,segment-ranges",&length);
+	if(!segments || length<32 || length>1024 || length%32) return -EINVAL;
+	for(i=0;i<length;i+=32) {
+		u64 dva=get_unaligned_le64(segments+i+16);
+		u64 size=ALIGN((u64)get_unaligned_le32(segments+i+24),OD_PAGE);
+		/* Same locked-36 normalization as the reviewed public m1n1 path. */
+		dva&=(1ULL<<36)-1;
+		if(!size || dva+size>(1ULL<<36) ||
+		   !od_disjoint(OD_IOVA,OD_SLOT_BYTES,dva,size)) return -EINVAL;
+	}
+	return 0;
+}
+
+static void apple_dart_m5_free_unpublished(struct apple_dart_m5_test *test)
+{
+	if(test->published) return;
+	if(test->root) memunmap(test->root);
+	if(test->leaf_mapped) dma_unmap_page(test->client,test->leaf_dma,OD_PAGE,DMA_TO_DEVICE);
+	if(test->allocation_mapped) dma_unmap_page(test->client,test->allocation_dma,4*OD_PAGE,DMA_BIDIRECTIONAL);
+	if(test->leaf) __free_page(test->leaf);
+	if(test->allocation) __free_pages(test->allocation,2);
+}
+
+int apple_dart_m5_test_prepare(struct device *provider, struct device *client,
+	struct module *owner, const struct apple_dart_m5_declaration *d,
+	struct apple_dart_m5_test **out, u32 *stage)
+{
+	struct apple_dart *dart;
+	struct apple_dart_m5_test *test;
+	struct device_node *dcp=NULL,*expected=NULL;
+	struct of_phandle_args args;
+	struct resource r;
+	u32 version,fw[4];
+	int ret=-EINVAL;
+	if(!stage) return ret;
+	*stage=1;
+	if(!provider || !client || !owner || !d || !out || PAGE_SIZE!=OD_PAGE) return ret;
+	*out=NULL;
+	*stage=2;
+	if(!od_declarations(d->pool_start,d->pool_end,d->root,d->preallocated_l2,d->vm_base,d->vm_size) ||
+	   region_intersects(d->pool_start,d->pool_end-d->pool_start,
+		IORESOURCE_SYSTEM_RAM,IORES_DESC_NONE)!=REGION_DISJOINT) return ret;
+	*stage=3;
+	expected=of_find_node_by_path("/soc/iommu@286340000");
+	dcp=of_find_node_by_path("/soc/dcp@286e00000");
+	if(!expected || !dcp || provider->of_node!=expected || client->of_node!=dcp ||
+	   !of_machine_is_compatible("apple,j704") || !of_machine_is_compatible("apple,t8142") ||
+	   !of_device_is_compatible(expected,"apple,t8142-dart") ||
+	   of_address_to_resource(expected,0,&r) || r.start!=0x286340000ULL || resource_size(&r)!=0x20000 ||
+	   of_device_is_available(dcp) || client->bus || client->iommu_group ||
+	   device_iommu_mapped(client) || get_dma_ops(client) ||
+	   !dev_is_dma_coherent(client) || !dev_is_dma_coherent(provider) ||
+	   of_property_read_u32(dcp,"owned,retention-handoff-version",&version) || version!=1 ||
+	   of_property_count_u32_elems(dcp,"apple,firmware-version")!=4 ||
+	   of_property_read_u32_array(dcp,"apple,firmware-version",fw,4) ||
+	   fw[0]!=27 || fw[1]!=2 || fw[2]!=98 || fw[3]!=1 ||
+	   apple_dart_m5_segment_gate(dcp)) goto nodes;
+	if(of_parse_phandle_with_args(dcp,"iommus","#iommu-cells",0,&args)) goto nodes;
+	ret=args.np==expected && args.args_count==1 && args.args[0]==23 ? 0 : -EINVAL;
+	of_node_put(args.np);if(ret) goto nodes;
+	*stage=4;
+	device_lock(provider);
+	if(!provider->driver || strcmp(provider->driver->name,"apple-dart")) {ret=-ENODEV;goto unlock;}
+	dart=dev_get_drvdata(provider);
+	if(!dart || dart->dev!=provider) {ret=-ENODEV;goto unlock;}
+	*stage=5;
+	mutex_lock(&apple_dart_groups_lock);
+	if(dart->m5_test || dart->sid2group[23]) {ret=-EBUSY;goto groups;}
+	*stage=6;
+	ret=pm_runtime_resume_and_get(provider);if(ret<0) goto groups;
+	*stage=7;
+	ret=apple_dart_m5_register_gate(dart,d->root);if(ret) goto pm;
+	*stage=8;
+	test=kzalloc(sizeof(*test),GFP_KERNEL);if(!test) {ret=-ENOMEM;goto pm;}
+	test->initial_faults=atomic64_read(&dart->sid_faults[23]);
+	test->dart=dart;test->client=get_device(client);test->owner=owner;test->declaration=*d;
+	test->leaf=alloc_page(GFP_KERNEL|__GFP_ZERO);
+	test->allocation=alloc_pages(GFP_KERNEL|__GFP_ZERO,2);
+	if(!test->leaf || !test->allocation) {ret=-ENOMEM;goto allocations;}
+	test->descriptor=od_descriptor(page_to_phys(test->leaf),0);
+	((u64 *)page_address(test->leaf))[0]=od_descriptor(page_to_phys(test->allocation)+OD_PAGE,1);
+	if(!test->descriptor || !((u64 *)page_address(test->leaf))[0]) {ret=-EINVAL;goto allocations;}
+	memset(page_address(test->allocation),0xa5,OD_PAGE);
+	memset(page_address(test->allocation)+2*OD_PAGE,0xa5,2*OD_PAGE);
+	*stage=9;
+	test->allocation_dma=dma_map_page(client,test->allocation,0,4*OD_PAGE,DMA_BIDIRECTIONAL);
+	if(dma_mapping_error(client,test->allocation_dma)) {ret=-EIO;goto allocations;}
+	test->allocation_mapped=true;
+	test->leaf_dma=dma_map_page(client,test->leaf,0,OD_PAGE,DMA_TO_DEVICE);
+	if(dma_mapping_error(client,test->leaf_dma)) {ret=-EIO;goto allocations;}
+	test->leaf_mapped=true;
+	if(test->allocation_dma!=page_to_phys(test->allocation) || test->leaf_dma!=page_to_phys(test->leaf)) {ret=-EINVAL;goto allocations;}
+	/* No table mapping or content access at prepare time. */
+	dart->m5_test=test;get_device(provider);*out=test;ret=0;*stage=10;
+	goto groups;
+allocations:
+	apple_dart_m5_free_unpublished(test);put_device(test->client);kfree(test);
+pm:
+	pm_runtime_put(provider);
+groups:
+	mutex_unlock(&apple_dart_groups_lock);
+unlock:
+	device_unlock(provider);
+nodes:
+	of_node_put(dcp);of_node_put(expected);return ret;
+}
+EXPORT_SYMBOL_GPL(apple_dart_m5_test_prepare);
+
+static int apple_dart_m5_cas(void *ctx)
+{
+	struct apple_dart_m5_test *test=ctx;
+	volatile u64 *slot=(volatile u64 *)test->root+OD_SLOT;
+	/* Same one fixed zero-only CAS as the qualified owned RAM test. Never
+	 * store/log/decode a foreign nonzero descriptor or follow its address. */
+	dma_wmb();
+	return cmpxchg64_relaxed(slot,0,test->descriptor)==0;
+}
+static void apple_dart_m5_pin(void *ctx)
+{
+	struct apple_dart_m5_test *test=ctx;
+	__module_get(test->owner);
+	/* No release/free/reclaim API exists for the published state. */
+}
+static int apple_dart_m5_readback(void *ctx)
+{
+	struct apple_dart_m5_test *test=ctx;
+	dma_wmb();
+	return READ_ONCE(((u64 *)test->root)[OD_SLOT])==test->descriptor ? 0 : -EIO;
+}
+static int apple_dart_m5_flush(void *ctx)
+{
+	struct apple_dart_m5_test *test=ctx;
+	struct apple_dart_stream_map map={.dart=test->dart};
+	__set_bit(23,map.sidmap);
+	return apple_dart_t8110_hw_tlb_command(&map,DART_T8110_TLB_CMD_OP_FLUSH_SID);
+}
+static u32 apple_dart_m5_guards(struct apple_dart_m5_test *test)
+{
+ unsigned char *bytes;
+ unsigned i;
+ u32 bad=0;
+	dma_sync_single_for_cpu(test->client,test->allocation_dma,4*OD_PAGE,DMA_BIDIRECTIONAL);
+	bytes=page_address(test->allocation);
+	/* Read only the three owned guard pages, never the IOREPORT buffer. */
+	for(i=0;i<OD_PAGE;i++) bad+=bytes[i]!=0xa5;
+	for(i=2*OD_PAGE;i<4*OD_PAGE;i++) bad+=bytes[i]!=0xa5;
+	dma_sync_single_for_device(test->client,test->allocation_dma,4*OD_PAGE,DMA_BIDIRECTIONAL);
+ for(i=0;i<3;i++) {
+  const struct apple_dart_m5_profile *p=&apple_dart_m5_profiles[i];
+  struct apple_dart_m5_extra *e=&test->extra[i];
+  unsigned j,total=OD_PAGE<<p->order;
+  if(!e->mapped)continue;
+  dma_sync_single_for_cpu(test->client,e->dma,total,DMA_BIDIRECTIONAL);
+  bytes=page_address(e->pages);
+  for(j=0;j<p->offset;j++)bad+=bytes[j]!=0xa5;
+  for(j=p->offset+p->capacity;j<total;j++)bad+=bytes[j]!=0xa5;
+  dma_sync_single_for_device(test->client,e->dma,total,DMA_BIDIRECTIONAL);
+ }
+ return bad;
+}
+int apple_dart_m5_test_status(struct apple_dart_m5_test *test,
+	struct apple_dart_m5_status *status)
+{
+	if(!test || !status) return -EINVAL;
+	mutex_lock(&apple_dart_groups_lock);
+	if(test->dart->m5_test!=test) {mutex_unlock(&apple_dart_groups_lock);return -EPERM;}
+	memset(status,0,sizeof(*status));
+	status->published=test->published;status->readback=test->readback;status->flushed=test->flushed;
+	status->iova=OD_IOVA;status->device_dva=test->declaration.vm_base+OD_IOVA;
+	status->buffer_pa=page_to_phys(test->allocation)+OD_PAGE;status->leaf_pa=page_to_phys(test->leaf);
+	status->fault_count=atomic64_read(&test->dart->sid_faults[23]);
+	status->guard_bad=apple_dart_m5_guards(test);
+	status->buffer_error=test->buffer_error;
+	mutex_unlock(&apple_dart_groups_lock);return 0;
+}
+EXPORT_SYMBOL_GPL(apple_dart_m5_test_status);
+
+int apple_dart_m5_test_publish(struct apple_dart_m5_test *test,
+	struct apple_dart_m5_status *status)
+{
+	static const struct od_publish_ops ops={apple_dart_m5_cas,apple_dart_m5_pin,
+		apple_dart_m5_readback,apple_dart_m5_flush};
+	int ret,cpu;
+	if(!test || !status) return -EINVAL;
+	mutex_lock(&apple_dart_groups_lock);
+	if(test->dart->m5_test!=test || test->published) {ret=-EBUSY;goto out;}
+	ret=apple_dart_m5_register_gate(test->dart,test->declaration.root);if(ret) goto out;
+	if(apple_dart_m5_guards(test) || atomic64_read(&test->dart->sid_faults[23])!=test->initial_faults) {ret=-EIO;goto out;}
+	/* Map only the fresh public declaration, never a followed TTBR pointer. */
+	test->root=memremap(test->declaration.root,OD_PAGE,MEMREMAP_WB);
+	if(!test->root) {ret=-ENOMEM;goto out;}
+	cpu=get_cpu();
+	if(cpu!=0) ret=-EXDEV;
+	else ret=od_publish(test,&ops,&test->published,&test->readback,&test->flushed);
+	put_cpu();
+	if(!test->published) {memunmap(test->root);test->root=NULL;}
+out:
+	mutex_unlock(&apple_dart_groups_lock);
+	/* Always report publication even when readback/flush failed. */
+	apple_dart_m5_test_status(test,status);return ret;
+}
+EXPORT_SYMBOL_GPL(apple_dart_m5_test_publish);
+
+int apple_dart_m5_test_release(struct apple_dart_m5_test *test)
+{
+	struct apple_dart *dart;
+	if(!test) return -EINVAL;
+	dart=test->dart;
+	mutex_lock(&apple_dart_groups_lock);
+	if(dart->m5_test!=test || test->published) {mutex_unlock(&apple_dart_groups_lock);return -EBUSY;}
+	apple_dart_m5_free_unpublished(test);dart->m5_test=NULL;
+	pm_runtime_put(dart->dev);put_device(dart->dev);put_device(test->client);kfree(test);
+	mutex_unlock(&apple_dart_groups_lock);return 0;
+}
+EXPORT_SYMBOL_GPL(apple_dart_m5_test_release);
+
+/* The CPU view is into Linux-owned data pages only. Callers must separately
+ * qualify each field/body access; returning a view does not authorize payload
+ * inspection. No foreign mapping, root or IOMMU register address is exposed.
+ */
+static void apple_dart_m5_view(struct apple_dart_m5_test *test,unsigned id,
+ struct apple_dart_m5_buffer *view)
+{
+ memset(view,0,sizeof(*view));
+ if(!id) {
+  view->cpu=page_address(test->allocation)+OD_PAGE;
+  view->device_dva=test->declaration.vm_base+OD_IOVA;
+  view->physical=page_to_phys(test->allocation)+OD_PAGE;
+  view->capacity=OD_PAGE;view->published=test->published;view->complete=test->flushed;
+ } else {
+  const struct apple_dart_m5_profile *p=&apple_dart_m5_profiles[id-1];
+  struct apple_dart_m5_extra *e=&test->extra[id-1];
+  if(!e->pages)return;
+  view->cpu=page_address(e->pages)+p->offset;
+  view->device_dva=test->declaration.vm_base+OD_IOVA+p->first_leaf*OD_PAGE;
+  view->physical=page_to_phys(e->pages)+p->offset;
+  view->capacity=p->capacity;view->published=e->published;view->complete=e->complete;
+ }
+}
+int apple_dart_m5_test_buffer(struct apple_dart_m5_test *test,unsigned id,
+ struct apple_dart_m5_buffer *view)
+{
+ int ret=0;
+ if(!test || !view || id>3)return -EINVAL;
+ mutex_lock(&apple_dart_groups_lock);
+ if(test->dart->m5_test!=test || (id && !test->extra[id-1].pages))ret=-ENOENT;
+ else apple_dart_m5_view(test,id,view);
+ mutex_unlock(&apple_dart_groups_lock);return ret;
+}
+EXPORT_SYMBOL_GPL(apple_dart_m5_test_buffer);
+
+int apple_dart_m5_test_add_buffer(struct apple_dart_m5_test *test,unsigned id,
+ struct apple_dart_m5_buffer *view)
+{
+ const struct apple_dart_m5_profile *p;
+ struct apple_dart_m5_extra *e;
+ u64 *owned_l2,descriptor,physical;
+ unsigned i,count,total;
+ int ret=0;
+ if(!test || !view || !id || id>3)return -EINVAL;
+ memset(view,0,sizeof(*view));
+ mutex_lock(&apple_dart_groups_lock);
+ if(test->dart->m5_test!=test || !test->published || !test->readback || !test->flushed) {ret=-EPERM;goto out;}
+ if(test->buffer_error || apple_dart_m5_guards(test) || atomic64_read(&test->dart->sid_faults[23])!=test->initial_faults) {ret=-EIO;goto out;}
+ p=&apple_dart_m5_profiles[id-1];e=&test->extra[id-1];
+ if(e->pages) {ret=-EEXIST;goto out;}
+ owned_l2=page_address(test->leaf);count=p->capacity/OD_PAGE;total=OD_PAGE<<p->order;
+ /* Inspect only slots in OUR newly allocated L2. The borrowed root is never
+  * read or written again. All four fixed profiles have disjoint leaf spans. */
+ for(i=0;i<count;i++)if(READ_ONCE(owned_l2[p->first_leaf+i])) {ret=-EEXIST;goto out;}
+ e->pages=alloc_pages(GFP_KERNEL|__GFP_ZERO,p->order);
+ if(!e->pages) {ret=-ENOMEM;goto out;}
+ physical=page_to_phys(e->pages)+p->offset;
+ if(!od_descriptor(physical,1) || !od_descriptor(physical+p->capacity-OD_PAGE,1)) {ret=-EINVAL;goto free;}
+ memset(page_address(e->pages),0xa5,total);
+ memset(page_address(e->pages)+p->offset,0,p->capacity);
+ e->dma=dma_map_page(test->client,e->pages,0,total,DMA_BIDIRECTIONAL);
+ if(dma_mapping_error(test->client,e->dma)) {ret=-EIO;goto free;}
+ e->mapped=true;
+ if(e->dma!=page_to_phys(e->pages)) {ret=-EINVAL;goto free;}
+ /* Root publication has already pinned the module/context. Link and retain
+  * this allocation before ANY own-L2 descriptor publication; no rollback/free
+  * after this point, even on a partial mapping or failed SID23 flush.
+  */
+ e->published=true;dma_wmb();
+ for(i=0;i<count;i++) {
+  descriptor=od_descriptor(physical+i*OD_PAGE,1);
+  if(cmpxchg64_relaxed(&owned_l2[p->first_leaf+i],0,descriptor)!=0) {test->buffer_error=true;ret=-EEXIST;goto out;}
+ }
+ dma_sync_single_for_device(test->client,test->leaf_dma,OD_PAGE,DMA_TO_DEVICE);
+ ret=apple_dart_m5_flush(test);
+ if(!ret)e->complete=true;else test->buffer_error=true;
+ goto out;
+free:
+ if(e->mapped)dma_unmap_page(test->client,e->dma,total,DMA_BIDIRECTIONAL);
+ __free_pages(e->pages,p->order);memset(e,0,sizeof(*e));
+out:
+ if(id && id<=3)apple_dart_m5_view(test,id,view);
+ mutex_unlock(&apple_dart_groups_lock);return ret;
+}
+EXPORT_SYMBOL_GPL(apple_dart_m5_test_add_buffer);
 
 static bool apple_dart_capable(struct device *dev, enum iommu_cap cap)
 {
